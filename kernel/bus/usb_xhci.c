@@ -191,6 +191,7 @@ typedef struct xhci_ctrl {
 
 static const usb_hcd_ops_t g_xhci_ops;
 static int xhci_start(usb_controller_t *c);
+static void xhci_slot_fill(usb_device_t *dev, u32 *slot, u32 entries);
 
 static inline u32 xr(volatile u8 *base, u32 off) {
     return *(volatile u32 *)(base + off);
