@@ -19,9 +19,14 @@
 #include <mcube/types.h>
 
 #define USB_MAX_CONTROLLERS 4
-#define USB_MAX_DEVICES     12
+#define USB_MAX_DEVICES     20
 #define USB_MAX_HID_FIELDS  48
 #define USB_MAX_TOUCH_CONTACTS 8
+/* Downstream ports of every hub, and how many hubs may sit between a device
+ * and the root port. Four tiers is what the USB 2.0 spec allows; one hub is
+ * what an all-in-one PC or a dock actually uses. */
+#define USB_HUB_MAX_PORTS   8
+#define USB_HUB_MAX_DEPTH   3
 
 /* Device speed. The values match the xHCI PORTSC speed field. */
 #define USB_SPEED_LOW       1
@@ -38,6 +43,8 @@
 
 /* Descriptor / request constants. */
 #define USB_REQ_GET_STATUS        0x00
+#define USB_REQ_CLEAR_FEATURE     0x01
+#define USB_REQ_SET_FEATURE       0x03
 #define USB_REQ_SET_ADDRESS       0x05
 #define USB_REQ_GET_DESCRIPTOR    0x06
 #define USB_REQ_SET_CONFIGURATION 0x09
@@ -50,6 +57,7 @@
 #define USB_DESC_ENDPOINT   5
 #define USB_DESC_HID        0x21
 #define USB_DESC_REPORT     0x22
+#define USB_DESC_HUB        0x29
 
 typedef struct PACKED usb_setup {
     u8  bmRequestType;
@@ -147,6 +155,13 @@ typedef struct usb_hcd_ops {
     int  (*port_count)(usb_controller_t *c);
     int  (*port_connected)(usb_controller_t *c, int port);
     int  (*dev_open)(usb_controller_t *c, int port, usb_device_t *dev);
+    /* Open a device that sits behind a hub. The hub has already reset the
+     * downstream port and the child still answers on address 0. Controllers
+     * that route by address (UHCI / EHCI) can leave this NULL: the core then
+     * fills in speed and address itself. xHCI needs the parent slot, the
+     * downstream port and the route string, so it implements it. */
+    int  (*child_open)(usb_controller_t *c, usb_device_t *hub, int port,
+                       usb_device_t *dev);
     /* Opposite of dev_open: release the slot/frame, DMA pages and port state
      * that dev_open()/intr_open() allocated. Called on every enumeration
      * failure path (and on detach, when a controller implements it) so a
@@ -182,6 +197,19 @@ struct usb_device {
     u8  class_code;
     u8  subclass;
     u8  protocol;
+
+    /* Topology. Devices on a root port have depth 0. A device behind a hub
+     * carries the xHCI route string (4 bits per tier) and the parent hub's
+     * slot / downstream port, plus the transaction translator to use when a
+     * full- or low-speed device hangs off a high-speed hub. */
+    u8  hub;                 /* 1 = this device is a hub */
+    u8  hub_ports;           /* downstream ports reported by the hub */
+    u8  depth;
+    u8  parent_idx;          /* index into g_devices, 0xFF for root devices */
+    u8  parent_port;
+    u8  parent_slot;         /* xHCI slot of the parent hub */
+    u8  tt_slot, tt_port;    /* xHCI transaction translator (0 = none) */
+    u32 route;
 
     /* Chosen HID interrupt IN endpoint. */
     u8  ep_in;

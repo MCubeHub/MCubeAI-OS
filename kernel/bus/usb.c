@@ -710,6 +710,7 @@ static void usb_hid_report(usb_device_t *dev, const u8 *data, u32 len) {
 typedef struct usb_hid_info {
     u8  iface;
     u8  protocol;
+    u8  hub;                /* an interface in this configuration is a hub */
     u16 report_len;
     int found;
 } usb_hid_info_t;
@@ -731,6 +732,7 @@ static void usb_parse_config(usb_device_t *dev, const u8 *buf, u32 len,
             *cfg_value = buf[off + 5];
         } else if (btype == USB_DESC_INTERFACE && blen >= 9) {
             u8 cls = buf[off + 5];
+            if (cls == 9) hi->hub = 1;
             in_hid = (cls == 3) && !hi->found;
             if (in_hid) {
                 hi->found = 1;
@@ -797,20 +799,149 @@ static void usb_log_bind(const usb_device_t *dev) {
     }
 }
 
+/* ---- hubs ------------------------------------------------------------- */
+
+/* Standard hub class requests. wIndex always carries the downstream port and
+ * bmRequestType is class/other: 0xA3 reads a port status, 0x23 changes it. */
+#define HUB_FEAT_PORT_RESET        4
+#define HUB_FEAT_PORT_POWER        8
+#define HUB_FEAT_C_PORT_CONNECTION 16
+#define HUB_FEAT_C_PORT_RESET      20
+
+#define HUB_STAT_CONNECTION (1u << 0)
+#define HUB_STAT_POWER      (1u << 8)
+#define HUB_STAT_LOW_SPEED  (1u << 9)
+#define HUB_STAT_HIGH_SPEED (1u << 10)
+#define HUB_CHANGE_CONNECTION (1u << 16)
+#define HUB_CHANGE_RESET      (1u << 20)
+
+static usb_device_t g_enum_dev;
+
+static int usb_scan_hub_ports(usb_device_t *hub, int hub_idx, u32 budget_ms);
+
+static int usb_hub_status(usb_device_t *hub, int port, u32 *out) {
+    u8 buf[4];
+    memset(buf, 0, sizeof(buf));
+    if (usb_control(hub, 0xA3, USB_REQ_GET_STATUS, 0, (u16)port, buf, 4) != 0)
+        return -1;
+    *out = (u32)buf[0] | ((u32)buf[1] << 8) |
+           ((u32)buf[2] << 16) | ((u32)buf[3] << 24);
+    return 0;
+}
+
+static int usb_hub_feature(usb_device_t *hub, u8 req, u16 feature, int port) {
+    return usb_control(hub, 0x23, req, feature, (u16)port, NULL, 0);
+}
+
+/* Hub descriptor, 0x29: bNbrPorts sits at offset 2. Nine bytes cover the
+ * removable-device bitmap of a full eight-port hub; a short reply is fine. */
+static int usb_hub_port_count(usb_device_t *hub) {
+    u8 buf[16];
+    memset(buf, 0, sizeof(buf));
+    if (usb_control(hub, 0xA0, USB_REQ_GET_DESCRIPTOR,
+                    (u16)(USB_DESC_HUB << 8), 0, buf, 9) != 0)
+        return 0;
+    if (buf[1] != USB_DESC_HUB) return 0;
+    return buf[2];
+}
+
+/* Power every downstream port once and give the hub time to bring them up. */
+static void usb_hub_power(usb_device_t *hub) {
+    int ports = hub->hub_ports;
+    if (ports > USB_HUB_MAX_PORTS) ports = USB_HUB_MAX_PORTS;
+    int woke = 0;
+    for (int p = 1; p <= ports; p++) {
+        u32 st;
+        if (usb_hub_status(hub, p, &st) != 0) continue;
+        if (!(st & HUB_STAT_POWER)) {
+            usb_hub_feature(hub, USB_REQ_SET_FEATURE, HUB_FEAT_PORT_POWER, p);
+            woke = 1;
+        }
+    }
+    if (woke) timer_sleep_ms(100);
+}
+
+/* Reset one downstream port and wait for C_PORT_RESET. Both change bits are
+ * cleared afterwards: a hub that keeps C_PORT_CONNECTION latched will not
+ * report the next attach. */
+static int usb_hub_port_reset(usb_device_t *hub, int port, u32 *out) {
+    if (usb_hub_feature(hub, USB_REQ_SET_FEATURE, HUB_FEAT_PORT_RESET, port) != 0)
+        return -1;
+
+    for (int i = 0; i < 60; i++) {
+        u32 st;
+        if (usb_hub_status(hub, port, &st) != 0) return -1;
+        if (st & HUB_CHANGE_RESET) {
+            usb_hub_feature(hub, USB_REQ_CLEAR_FEATURE, HUB_FEAT_C_PORT_RESET,
+                            port);
+            usb_hub_feature(hub, USB_REQ_CLEAR_FEATURE,
+                            HUB_FEAT_C_PORT_CONNECTION, port);
+            if (out) *out = st;
+            return 0;
+        }
+        timer_sleep_ms(5);
+    }
+    return -1;
+}
+
+/* Is a device already bound on this hub port? The rescan pass runs every
+ * 750 ms, so without this check it would reset (and re-enumerate) every
+ * device behind a hub forever. */
+static int usb_hub_child_present(int hub_idx, int port) {
+    for (int i = 0; i < g_dev_count; i++)
+        if (g_devices[i].parent_idx == hub_idx &&
+            g_devices[i].parent_port == (u8)port)
+            return 1;
+    return 0;
+}
+
 /* ---- enumeration ----------------------------------------------------- */
 
 /* Enumeration works on a scratch device, not on the next free table entry.
  * A failed attempt therefore cannot leave half-initialised state behind for
  * the next hot-plug scan, and g_devices[] only ever holds bound devices. */
-static usb_device_t g_enum_dev;
 
-static void usb_enumerate(usb_controller_t *c, int port) {
+/* Open a child device. Controllers that route by USB address (UHCI, and EHCI
+ * for high-speed devices) need nothing beyond the speed: the hub already
+ * reset the downstream port and the child answers on address 0. */
+static int usb_child_open(usb_controller_t *c, usb_device_t *hub, int port,
+                          usb_device_t *dev) {
+    if (c->ops->child_open)
+        return c->ops->child_open(c, hub, port, dev);
+
+    u32 st;
+    if (usb_hub_status(hub, port, &st) != 0) return -1;
+
+    if (st & HUB_STAT_LOW_SPEED) dev->speed = USB_SPEED_LOW;
+    else if (st & HUB_STAT_HIGH_SPEED) dev->speed = USB_SPEED_HIGH;
+    else dev->speed = USB_SPEED_FULL;
+
+    /* A full- or low-speed device behind a high-speed hub needs split
+     * transactions, which the EHCI driver does not implement. */
+    if (dev->speed != USB_SPEED_HIGH && strcmp(c->ops->name, "ehci") == 0) {
+        kprintf("[usb] ehci: %s-speed device behind hub port %d needs split "
+                "transfers, skipped\n",
+                dev->speed == USB_SPEED_LOW ? "low" : "full", port);
+        return -1;
+    }
+
+    dev->address = 0;
+    dev->ep0_maxp = (dev->speed == USB_SPEED_HIGH) ? 64 : 8;
+    return 0;
+}
+
+static void usb_enumerate(usb_controller_t *c, int port, int hub_idx,
+                          int hub_port, int depth, u32 route) {
     if (g_dev_count >= USB_MAX_DEVICES) return;
 
     usb_device_t *dev = &g_enum_dev;
     memset(dev, 0, sizeof(*dev));
     dev->ctrl = c;
     dev->port = (u8)port;
+    dev->depth = (u8)depth;
+    dev->route = route;
+    dev->parent_idx = (hub_idx < 0) ? 0xFF : (u8)hub_idx;
+    dev->parent_port = (u8)hub_port;
     dev->x_idx = -1;
     dev->y_idx = -1;
     dev->btn_idx = -1;
@@ -824,9 +955,15 @@ static void usb_enumerate(usb_controller_t *c, int port) {
         dev->t_cid[t] = -1;
     }
 
-    if (c->ops->dev_open(c, port, dev) != 0) {
-        kprintf("[usb] %s port %d: reset failed\n", c->ops->name, port);
-        usb_diag_note("%s p%d: port reset failed", c->ops->name, port);
+    if (hub_idx < 0) {
+        if (c->ops->dev_open(c, port, dev) != 0) {
+            kprintf("[usb] %s port %d: reset failed\n", c->ops->name, port);
+            usb_diag_note("%s p%d: port reset failed", c->ops->name, port);
+            return;
+        }
+    } else if (usb_child_open(c, &g_devices[hub_idx], hub_port, dev) != 0) {
+        usb_diag_note("%s: hub %d port %d failed", c->ops->name, hub_idx,
+                      hub_port);
         return;
     }
 
@@ -888,6 +1025,28 @@ static void usb_enumerate(usb_controller_t *c, int port) {
         kprintf("[usb] %s port %d: SET_CONFIGURATION(%u) failed\n",
                 c->ops->name, port, (u32)cfg_value);
         goto fail;
+    }
+
+    /* A hub is not an input device itself, but everything behind it is: the
+     * touch digitizer inside an all-in-one panel, the keyboard on a dock and
+     * the ports on a monitor's USB strip all sit behind one. Bind it and walk
+     * its downstream ports. */
+    if (dd.bDeviceClass == 9 || hi.hub) {
+        dev->hub = 1;
+        dev->hub_ports = (u8)usb_hub_port_count(dev);
+        if (dev->hub_ports > USB_HUB_MAX_PORTS)
+            dev->hub_ports = USB_HUB_MAX_PORTS;
+
+        int idx = g_dev_count;
+        g_devices[g_dev_count++] = *dev;
+        kprintf("[usb] hub %04x:%04x with %u port(s) on %s port %d\n",
+                dev->vendor, dev->product, (u32)dev->hub_ports, c->ops->name,
+                port);
+        usb_hub_power(&g_devices[idx]);
+        if (depth < USB_HUB_MAX_DEPTH)
+            usb_scan_hub_ports(&g_devices[idx], idx, USB_ENUM_BUDGET_MS);
+        memset(dev, 0, sizeof(*dev));
+        return;
     }
 
     if (!hi.found) {
@@ -955,6 +1114,39 @@ fail:
      * The scratch device is then wiped so nothing carries over. */
     if (c->ops->dev_close) c->ops->dev_close(c, dev);
     memset(dev, 0, sizeof(*dev));
+}
+
+/* Walk one hub's downstream ports: connection and power come from the hub's
+ * own port status, the port is reset through the hub, and the child is then
+ * enumerated the same way as a root-port device. */
+static int usb_scan_hub_ports(usb_device_t *hub, int hub_idx, u32 budget_ms) {
+    int ports = hub->hub_ports;
+    if (ports > USB_HUB_MAX_PORTS) ports = USB_HUB_MAX_PORTS;
+
+    int before = g_dev_count;
+    u64 t0 = timer_uptime_ms();
+
+    for (int p = 1; p <= ports; p++) {
+        if (timer_uptime_ms() - t0 > budget_ms) break;
+        if (g_dev_count >= USB_MAX_DEVICES) break;
+        if (usb_hub_child_present(hub_idx, p)) continue;
+
+        u32 st;
+        if (usb_hub_status(hub, p, &st) != 0) continue;
+        if (!(st & HUB_STAT_CONNECTION)) continue;
+
+        u32 after = 0;
+        if (usb_hub_port_reset(hub, p, &after) != 0) {
+            kprintf("[usb] hub port %d: reset did not complete\n", p);
+            continue;
+        }
+        if (!(after & HUB_STAT_CONNECTION)) continue;
+
+        kprintf("[usb] hub port %d: device attached\n", p);
+        usb_enumerate(hub->ctrl, hub->port, hub_idx, p, hub->depth + 1,
+                      hub->route | ((u32)p << (4 * hub->depth)));
+    }
+    return g_dev_count - before;
 }
 
 /* ---- init / runtime poll ---------------------------------------------- */
@@ -1057,7 +1249,7 @@ static int usb_scan_controller(usb_controller_t *c, u32 budget_ms) {
 
         u64 pt = timer_uptime_ms();
         kprintf("[usb] %s port %d: device attached\n", c->ops->name, p);
-        usb_enumerate(c, p);
+        usb_enumerate(c, p, -1, 0, 0, 0);
         pt = timer_uptime_ms() - pt;
         if (pt > 400)
             kprintf("[usb] %s port %d: took %u ms\n", c->ops->name, p,
@@ -1104,6 +1296,14 @@ void usb_enum_task(void *arg) {
 
             usb_scan_controller(c, first ? USB_ENUM_BUDGET_MS
                                          : USB_RESCAN_BUDGET_MS);
+        }
+
+        /* A device behind a hub is invisible to the root-port scan, so every
+         * pass also walks the downstream ports of the hubs already bound.
+         * New attaches are picked up this way within a second. */
+        for (int i = 0; i < g_dev_count; i++) {
+            if (!g_devices[i].hub) continue;
+            usb_scan_hub_ports(&g_devices[i], i, USB_RESCAN_BUDGET_MS);
         }
 
         flags = irq_save();
@@ -1163,7 +1363,6 @@ void usb_get_info(struct mcube_usb_info *out) {
     i->ctrl_uhci = g_n_uhci;
     i->ctrl_ehci = g_n_ehci;
     i->ctrl_xhci = g_n_xhci;
-    i->devs = (u32)g_dev_count;
     i->rescans = g_rescans;
 
     for (int ci = 0; ci < g_ctrl_count; ci++) {
@@ -1184,6 +1383,9 @@ void usb_get_info(struct mcube_usb_info *out) {
         default: break;
         }
     }
+    /* Hubs are not input devices: the card counts what can actually move a
+     * pointer or type, not every enumerated node. */
+    i->devs = i->kbd + i->ptr + i->touch;
 
     usize n = strlen(g_note);
     if (n >= sizeof(i->text)) n = sizeof(i->text) - 1;

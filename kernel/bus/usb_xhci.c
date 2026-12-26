@@ -108,6 +108,13 @@
 #define EP_TYPE_CONTROL 4
 #define EP_TYPE_INT_IN  7
 
+/* Slot Context: parent hub / transaction translator fields, only meaningful
+ * for a device on a hub's downstream port. */
+#define SLOT2_PARENT_HUB(s)  ((u32)(s) << 16)
+#define SLOT2_PARENT_PORT(p) ((u32)(p) << 24)
+#define SLOT3_TT_HUB(s)      ((u32)(s) << 8)
+#define SLOT3_TT_PORT(p)     ((u32)(p) << 16)
+
 #define ctx_size(hc)    ((u32)(hc)->csz * 32u)
 
 #define barrier() __asm__ __volatile__("" ::: "memory")
@@ -393,8 +400,7 @@ static int xhci_set_address(usb_controller_t *c, usb_device_t *dev,
         memset(in, 0, 4096);
         *(u32 *)(in + 4) = 0x2;                     /* add slot + EP0 */
         u32 *slot = (u32 *)(in + csz);
-        slot[0] = SLOT0_SPEED(dev->speed) | SLOT0_ENTRIES(1);
-        slot[1] = SLOT1_PORT(dev->port);
+        xhci_slot_fill(dev, slot, 1);
         u32 *ep0 = (u32 *)(in + csz * 2);
         ep0[1] = EP1_MAXPACKET(dev->ep0_maxp) | EP1_CERR(3) |
                  EP1_TYPE(EP_TYPE_CONTROL);
@@ -413,6 +419,98 @@ static int xhci_set_address(usb_controller_t *c, usb_device_t *dev,
 }
 
 static int xhci_dev_open(usb_controller_t *c, int port, usb_device_t *dev);
+static void xhci_dev_release(xhci_ctrl_t *hc, xhci_dev_t *d);
+
+/* Fill Slot Context dwords 0..3. Endpoint contexts are the caller's job.
+ * A root-port device leaves the route string and the parent fields at zero;
+ * a device behind a hub carries the route string built by the USB core, the
+ * parent hub's slot and downstream port, and - when it is full or low speed
+ * behind a high-speed hub - the transaction translator to route through. */
+static void xhci_slot_fill(usb_device_t *dev, u32 *slot, u32 entries) {
+    u32 d0 = SLOT0_SPEED(dev->speed) | SLOT0_ENTRIES(entries);
+
+    slot[0] = d0;
+    slot[1] = SLOT1_PORT(dev->port);
+    slot[2] = 0;
+    slot[3] = 0;
+    if (!dev->depth) return;
+
+    slot[0] = d0 | (dev->route & 0xFFFFFu);
+    slot[2] = SLOT2_PARENT_HUB(dev->parent_slot) |
+              SLOT2_PARENT_PORT(dev->parent_port);
+    if (dev->tt_slot)
+        slot[3] = SLOT3_TT_HUB(dev->tt_slot) | SLOT3_TT_PORT(dev->tt_port);
+}
+
+/* Allocate a slot, install EP0 and run Address Device. Shared by root-port
+ * devices and devices behind a hub; the topology is already filled in on
+ * `dev` when this runs. */
+static int xhci_slot_alloc(usb_controller_t *c, usb_device_t *dev) {
+    xhci_ctrl_t *hc = (xhci_ctrl_t *)c->priv;
+
+    xhci_dev_t *d = kzalloc(sizeof(*d));
+    if (!d) return -1;
+
+    d->ep0_maxp = dev->ep0_maxp;
+
+    d->dev_ctx_phys = usb_dma_alloc(2);
+    d->in_ctx_phys = usb_dma_alloc(2);
+    u64 ep0_phys = usb_dma_alloc(1);
+    if (!d->dev_ctx_phys || !d->in_ctx_phys || !ep0_phys) {
+        xhci_dev_release(hc, d);
+        return -1;
+    }
+    d->dev_ctx = phys_to_virt(d->dev_ctx_phys);
+    d->in_ctx = phys_to_virt(d->in_ctx_phys);
+    ring_init(hc, &d->ep0, ep0_phys, XHCI_RING_TRBS);
+
+    /* Enable Slot. */
+    d->slot = 0;
+    u32 slot_id = 0;
+    u64 trb = 0;
+    xhci_ring_cmd(hc, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT), &trb);
+    if (xhci_wait_cmd(hc, trb, &slot_id) != 0) {
+        xhci_dev_release(hc, d);
+        return -1;
+    }
+    d->slot = (u8)slot_id;
+    if (d->slot == 0 || d->slot > hc->max_slots || d->slot > XHCI_MAX_SLOTS) {
+        kprintf("[usb] xhci: bad slot %u (max %u)\n", (u32)d->slot,
+                hc->max_slots);
+        xhci_dev_release(hc, d);
+        return -1;
+    }
+
+    hc->dcbaa[d->slot] = d->dev_ctx_phys;
+    hc->slots[d->slot] = d;
+    d->ep_id = 3;               /* endpoint 1 IN */
+
+    /* Address Device: slot context plus EP0. */
+    u32 csz = ctx_size(hc);
+    memset(d->in_ctx, 0, 4096);
+    *(u32 *)(d->in_ctx + 4) = 0x3;
+    u32 *slot = (u32 *)(d->in_ctx + csz);
+    xhci_slot_fill(dev, slot, 1);
+    u32 *ep0 = (u32 *)(d->in_ctx + csz * 2);
+    ep0[0] = EP0_INTERVAL(0);
+    ep0[1] = EP1_MAXPACKET(dev->ep0_maxp) | EP1_CERR(3) |
+             EP1_TYPE(EP_TYPE_CONTROL);
+    ep0[2] = (u32)d->ep0.phys | 1;
+    ep0[3] = (u32)(d->ep0.phys >> 32);
+    ep0[4] = 8;
+
+    trb = 0;
+    xhci_ring_cmd(hc, d->in_ctx_phys, 0,
+                  TRB_TYPE(TRB_ADDRESS_DEV) | TRB_SLOT(d->slot), &trb);
+    if (xhci_wait_cmd(hc, trb, NULL) != 0) {
+        xhci_dev_release(hc, d);
+        return -1;
+    }
+
+    dev->address = d->slot;
+    dev->hcd_priv = d;
+    return 0;
+}
 
 /* Release one device: Disable Slot (so the controller stops DMA into these
  * rings) and return every page xhci_dev_open()/xhci_intr_open() allocated.
@@ -449,8 +547,9 @@ static void xhci_dev_close(usb_controller_t *c, usb_device_t *dev) {
 
     /* Leave the port powered and clear the sticky change bits. A full port
      * reset here would immediately queue the same failing device again; the
-     * normal rescan path still retries it after a replug. */
-    if (dev->port > 0 && dev->port <= (u8)hc->ports) {
+     * normal rescan path still retries it after a replug. A device behind a
+     * hub owns no root port, so there is nothing to acknowledge for it. */
+    if (dev->depth == 0 && dev->port > 0 && dev->port <= (u8)hc->ports) {
         u32 reg = OP_PORTSC(dev->port - 1);
         u32 v = xr(hc->op, reg);
         xw(hc->op, reg, (v & ~PS_PLS_MASK) | PS_CHANGE_MASK | (v & PS_PP));
@@ -499,73 +598,33 @@ static int xhci_dev_open(usb_controller_t *c, int port, usb_device_t *dev) {
         return -1;
     }
 
-    xhci_dev_t *d = kzalloc(sizeof(*d));
-    if (!d) return -1;
-
     dev->speed = (u8)speed;
     dev->address = 0;
-    dev->ep0_maxp = (speed == USB_SPEED_HIGH) ? 64 : 8;
-    d->ep0_maxp = dev->ep0_maxp;
-
-    d->dev_ctx_phys = usb_dma_alloc(2);
-    d->in_ctx_phys = usb_dma_alloc(2);
-    u64 ep0_phys = usb_dma_alloc(1);
-    if (!d->dev_ctx_phys || !d->in_ctx_phys || !ep0_phys) {
-        xhci_dev_release(hc, d);
-        return -1;
-    }
-    d->dev_ctx = phys_to_virt(d->dev_ctx_phys);
-    d->in_ctx = phys_to_virt(d->in_ctx_phys);
-    ring_init(hc, &d->ep0, ep0_phys, XHCI_RING_TRBS);
-
-    /* Enable Slot. */
-    d->slot = 0;
-    u32 slot_id = 0;
-    u64 trb = 0;
-    xhci_ring_cmd(hc, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT), &trb);
-    if (xhci_wait_cmd(hc, trb, &slot_id) != 0) {
-        xhci_dev_release(hc, d);
-        return -1;
-    }
-    d->slot = (u8)slot_id;
-    if (d->slot == 0 || d->slot > hc->max_slots || d->slot > XHCI_MAX_SLOTS) {
-        kprintf("[usb] xhci: bad slot %u (max %u)\n", (u32)d->slot,
-                hc->max_slots);
-        xhci_dev_release(hc, d);
-        return -1;
-    }
-
-    hc->dcbaa[d->slot] = d->dev_ctx_phys;
-    hc->slots[d->slot] = d;
-    d->ep_id = 3;               /* endpoint 1 IN */
-
-    /* Address Device: slot context plus EP0. */
-    u32 csz = ctx_size(hc);
-    memset(d->in_ctx, 0, 4096);
-    *(u32 *)(d->in_ctx + 4) = 0x3;
-    u32 *slot = (u32 *)(d->in_ctx + csz);
-    slot[0] = SLOT0_SPEED(dev->speed) | SLOT0_ENTRIES(1);
-    slot[1] = SLOT1_PORT(port);
-    u32 *ep0 = (u32 *)(d->in_ctx + csz * 2);
-    ep0[0] = EP0_INTERVAL(0);
-    ep0[1] = EP1_MAXPACKET(dev->ep0_maxp) | EP1_CERR(3) |
-             EP1_TYPE(EP_TYPE_CONTROL);
-    ep0[2] = (u32)d->ep0.phys | 1;
-    ep0[3] = (u32)(d->ep0.phys >> 32);
-    ep0[4] = 8;
-
-    trb = 0;
-    xhci_ring_cmd(hc, d->in_ctx_phys, 0,
-                  TRB_TYPE(TRB_ADDRESS_DEV) | TRB_SLOT(d->slot), &trb);
-    if (xhci_wait_cmd(hc, trb, NULL) != 0) {
-        xhci_dev_release(hc, d);
-        return -1;
-    }
-
-    dev->address = d->slot;
     dev->port = (u8)port;
-    dev->hcd_priv = d;
-    return 0;
+    dev->ep0_maxp = (speed == USB_SPEED_HIGH) ? 64 : 8;
+    return xhci_slot_alloc(c, dev);
+}
+
+/* Open a device on a hub's downstream port. The hub has already reset the
+ * port, so there is no root-port reset here: the slot context carries the
+ * route string, the parent hub slot and port, and the transaction translator
+ * for a full/low-speed device behind a high-speed hub. */
+static int xhci_child_open(usb_controller_t *c, usb_device_t *hub, int port,
+                           usb_device_t *dev) {
+    xhci_ctrl_t *hc = (xhci_ctrl_t *)c->priv;
+    if (!hc || !hub) return -1;
+
+    dev->parent_slot = hub->address;
+    dev->parent_port = (u8)port;
+
+    /* Single-TT hubs report protocol 1 and address every device through TT
+     * port 1; multi-TT hubs (protocol 2) have one TT per downstream port. */
+    if (hub->speed == USB_SPEED_HIGH &&
+        (dev->speed == USB_SPEED_LOW || dev->speed == USB_SPEED_FULL)) {
+        dev->tt_slot = hub->address;
+        dev->tt_port = (hub->protocol == 2) ? (u8)port : 1;
+    }
+    return xhci_slot_alloc(c, dev);
 }
 
 static int xhci_intr_open(usb_controller_t *c, usb_device_t *dev,
@@ -606,8 +665,7 @@ static int xhci_intr_open(usb_controller_t *c, usb_device_t *dev,
     memset(d->in_ctx, 0, 4096);
     *(u32 *)(d->in_ctx + 4) = (1u << 0) | (1u << ep_id);
     u32 *slot = (u32 *)(d->in_ctx + csz);
-    slot[0] = SLOT0_SPEED(dev->speed) | SLOT0_ENTRIES(ep_id);
-    slot[1] = SLOT1_PORT(dev->port);
+    xhci_slot_fill(dev, slot, ep_id);
     u32 *ep = (u32 *)(d->in_ctx + csz * (ep_id + 1));
     ep[0] = EP0_INTERVAL(ival);
     ep[1] = EP1_MAXPACKET(maxp ? maxp : 8) | EP1_CERR(3) |
@@ -668,6 +726,7 @@ static const usb_hcd_ops_t g_xhci_ops = {
     .port_count = xhci_port_count,
     .port_connected = xhci_port_connected,
     .dev_open = xhci_dev_open,
+    .child_open = xhci_child_open,
     .dev_close = xhci_dev_close,
     .set_address = xhci_set_address,
     .control = xhci_control,
