@@ -707,18 +707,25 @@ static void usb_hid_report(usb_device_t *dev, const u8 *data, u32 len) {
 
 /* ---- configuration descriptor parsing -------------------------------- */
 
-typedef struct usb_hid_info {
+typedef struct usb_hid_iface {
     u8  iface;
     u8  protocol;
-    u8  hub;                /* an interface in this configuration is a hub */
+    u8  ep_in;
+    u8  ep_interval;
+    u16 ep_maxp;
     u16 report_len;
-    int found;
+} usb_hid_iface_t;
+
+typedef struct usb_hid_info {
+    u8  count;
+    u8  hub;                /* an interface in this configuration is a hub */
+    usb_hid_iface_t list[USB_MAX_HID_IFACES];
 } usb_hid_info_t;
 
 static void usb_parse_config(usb_device_t *dev, const u8 *buf, u32 len,
                              usb_hid_info_t *hi, u8 *cfg_value) {
     u32 off = 0;
-    int in_hid = 0;
+    int cur = -1;           /* interface currently being filled */
 
     memset(hi, 0, sizeof(*hi));
     *cfg_value = 1;
@@ -732,37 +739,38 @@ static void usb_parse_config(usb_device_t *dev, const u8 *buf, u32 len,
             *cfg_value = buf[off + 5];
         } else if (btype == USB_DESC_INTERFACE && blen >= 9) {
             u8 cls = buf[off + 5];
+            cur = -1;
             if (cls == 9) hi->hub = 1;
-            in_hid = (cls == 3) && !hi->found;
-            if (in_hid) {
-                hi->found = 1;
-                hi->iface = buf[off + 2];
-                hi->protocol = buf[off + 7];
+            if (cls == 3 && hi->count < USB_MAX_HID_IFACES) {
+                usb_hid_iface_t *it = &hi->list[hi->count];
+                it->iface = buf[off + 2];
+                it->protocol = buf[off + 7];
+                cur = hi->count++;
                 /* The interface class identifies HID; report it instead of the
                  * device class, which is 0 for most composite HID devices. */
                 dev->class_code = cls;
                 dev->subclass = buf[off + 6];
                 dev->protocol = buf[off + 7];
             }
-        } else if (btype == USB_DESC_HID && blen >= 9 && in_hid) {
-            hi->report_len = (u16)(buf[off + 7] | (buf[off + 8] << 8));
-        } else if (btype == USB_DESC_ENDPOINT && blen >= 7 && in_hid) {
+        } else if (btype == USB_DESC_HID && blen >= 9 && cur >= 0) {
+            hi->list[cur].report_len =
+                (u16)(buf[off + 7] | (buf[off + 8] << 8));
+        } else if (btype == USB_DESC_ENDPOINT && blen >= 7 && cur >= 0) {
             u8 attr = buf[off + 3] & 0x03;
             u8 addr = buf[off + 2];
-            if (attr == 3 && (addr & 0x80) && dev->ep_in == 0) {
-                dev->ep_in = addr;
-                dev->ep_maxp = (u16)((buf[off + 4] |
-                                      (buf[off + 5] << 8)) & 0x7FF);
-                dev->ep_interval = buf[off + 6];
+            usb_hid_iface_t *it = &hi->list[cur];
+            if (attr == 3 && (addr & 0x80) && !it->ep_in) {
+                it->ep_in = addr;
+                it->ep_maxp = (u16)((buf[off + 4] |
+                                     (buf[off + 5] << 8)) & 0x7FF);
+                it->ep_interval = buf[off + 6];
             }
         }
         off += blen;
     }
 }
 
-/* ---- device logging -------------------------------------------------- */
-
-static void usb_log_bind(const usb_device_t *dev) {
+/* ---- device logging -------------------------------------------------- */static void usb_log_bind(const usb_device_t *dev) {
     if (dev->kind == USB_HID_KEYBOARD) {
         kprintf("[usb] keyboard %04x:%04x class %02x:%02x:%02x -> boot "
                 "keyboard, report %u bytes\n", dev->vendor, dev->product,
@@ -930,6 +938,28 @@ static int usb_child_open(usb_controller_t *c, usb_device_t *hub, int port,
     return 0;
 }
 
+/* Wipe the HID decoding state before a second interface is tried: the field
+ * table, the contact map and the chosen report all belong to one report
+ * descriptor. */
+static void usb_hid_reset(usb_device_t *dev) {
+    dev->kind = USB_HID_NONE;
+    dev->report_id = 0;
+    dev->report_len = 0;
+    dev->field_count = 0;
+    dev->x_idx = -1;
+    dev->y_idx = -1;
+    dev->btn_idx = -1;
+    dev->tip_idx = -1;
+    dev->cid_idx = -1;
+    dev->touch_contacts = 0;
+    for (int t = 0; t < USB_MAX_TOUCH_CONTACTS; t++) {
+        dev->t_x[t] = -1;
+        dev->t_y[t] = -1;
+        dev->t_tip[t] = -1;
+        dev->t_cid[t] = -1;
+    }
+}
+
 static void usb_enumerate(usb_controller_t *c, int port, int hub_idx,
                           int hub_port, int depth, u32 route) {
     if (g_dev_count >= USB_MAX_DEVICES) return;
@@ -1049,45 +1079,63 @@ static void usb_enumerate(usb_controller_t *c, int port, int hub_idx,
         return;
     }
 
-    if (!hi.found) {
+    if (hi.count == 0) {
         kprintf("[usb] %04x:%04x is not a HID interface, ignored\n",
                 dev->vendor, dev->product);
         goto fail;
     }
 
-    u32 rlen = hi.report_len;
-    if (rlen > 1024) rlen = 1024;
-    /* Report descriptors are interface recipients (bmRequestType 0x81). */
-    if (rlen && usb_control(dev, 0x81, USB_REQ_GET_DESCRIPTOR,
-                            (u16)(USB_DESC_REPORT << 8), hi.iface, g_erbuf,
-                            rlen) == 0) {
-        usb_hid_parse(dev, g_erbuf, rlen);
-    }
+    /* Try every HID interface until one decodes into something the input stack
+     * understands. An all-in-one panel typically exposes the touch digitizer,
+     * a pen collection and a keyboard; stopping at the first interface is what
+     * used to throw the touch collection away. */
+    u8 used_iface = 0;
+    for (u8 k = 0; k < hi.count && dev->kind == USB_HID_NONE; k++) {
+        usb_hid_iface_t *it = &hi.list[k];
+        if (!it->ep_in) continue;
 
-    if (dev->kind == USB_HID_NONE) {
-        if (hi.protocol == 2) {
+        usb_hid_reset(dev);
+        dev->ep_in = it->ep_in;
+        dev->ep_maxp = it->ep_maxp;
+        dev->ep_interval = it->ep_interval;
+        dev->protocol = it->protocol;
+        used_iface = it->iface;
+
+        u32 rlen = it->report_len;
+        if (rlen > 1024) rlen = 1024;
+        /* Report descriptors are interface recipients (bmRequestType 0x81). */
+        if (rlen && usb_control(dev, 0x81, USB_REQ_GET_DESCRIPTOR,
+                                (u16)(USB_DESC_REPORT << 8), it->iface,
+                                g_erbuf, rlen) == 0) {
+            usb_hid_parse(dev, g_erbuf, rlen);
+        }
+
+        if (dev->kind == USB_HID_NONE && it->protocol == 2) {
             /* No usable report descriptor: HID boot protocol, 3-byte mouse. */
             dev->kind = USB_HID_MOUSE;
             dev->report_len = 3;
-            kprintf("[usb] %04x:%04x report descriptor unusable, "
-                    "falling back to HID boot protocol (mouse)\n",
-                    dev->vendor, dev->product);
-        } else if (hi.protocol == 1) {
+        } else if (dev->kind == USB_HID_NONE && it->protocol == 1) {
             /* Boot keyboard: 8-byte report, decoded positionally. */
             dev->kind = USB_HID_KEYBOARD;
             dev->report_len = 8;
-            kprintf("[usb] %04x:%04x report descriptor unusable, "
-                    "falling back to HID boot protocol (keyboard)\n",
-                    dev->vendor, dev->product);
-        } else {
-            kprintf("[usb] hid %04x:%04x has no pointer/touch/keyboard usage, "
-                    "ignored\n", dev->vendor, dev->product);
-            goto fail;
+        }
+
+        if (dev->kind != USB_HID_NONE) {
+            kprintf("[usb] %04x:%04x interface %u -> kind %u, report %u "
+                    "bytes\n", dev->vendor, dev->product, (u32)it->iface,
+                    (u32)dev->kind, (u32)dev->report_len);
         }
     }
 
+    if (dev->kind == USB_HID_NONE) {
+        kprintf("[usb] hid %04x:%04x has no pointer/touch/keyboard usage in "
+                "%u interface(s), ignored\n", dev->vendor, dev->product,
+                (u32)hi.count);
+        goto fail;
+    }
+
     /* Periodic reports instead of the 10 ms HID default. */
-    usb_control(dev, 0x21, USB_REQ_SET_IDLE, 0, hi.iface, NULL, 0);
+    usb_control(dev, 0x21, USB_REQ_SET_IDLE, 0, used_iface, NULL, 0);
 
     if (!dev->ep_in || c->ops->intr_open(c, dev, dev->ep_in, dev->ep_maxp,
                                          dev->ep_interval) != 0) {

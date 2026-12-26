@@ -21,6 +21,10 @@
 #define USB_MAX_CONTROLLERS 4
 #define USB_MAX_DEVICES     20
 #define USB_MAX_HID_FIELDS  48
+/* HID interfaces per configuration. A precision touch panel usually exposes
+ * the touch collection, a pen collection and sometimes a keyboard, each as its
+ * own interface. */
+#define USB_MAX_HID_IFACES  4
 #define USB_MAX_TOUCH_CONTACTS 8
 /* Downstream ports of every hub, and how many hubs may sit between a device
  * and the root port. Four tiers is what the USB 2.0 spec allows; one hub is
