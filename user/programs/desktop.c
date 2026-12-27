@@ -524,9 +524,30 @@ static u32 *px_at(u32 *buf, int stride, int bw, int bh, int x, int y) {
  * smooth edges instead of the stair-stepped 1 bpp look it had before. The back
  * buffer stores R and B in an order set by the boot pixel format, so the blend
  * is done in the surface's own channel order and written back the same way. */
+/* Stem darkening for grayscale antialiasing.
+ *
+ * A 13 px glyph lands most of its vertical strokes on half pixels, so a stem
+ * is one white column flanked by two mid-grey ones. On a dark desktop that
+ * reads as haze rather than as sharp text, which is exactly why the UI looked
+ * soft next to a subpixel-antialiased desktop. Pushing mid coverage towards
+ * full ink (a gentle S-curve, not a gamma change) keeps the glyph edges
+ * antialiased while making the stems solid. */
+static u8 g_cov_boost[256];
+static int g_cov_ready;
+
+static void cov_boost_init(void) {
+    for (int a = 0; a < 256; a++) {
+        int v = a + (a * (255 - a)) / 200;
+        g_cov_boost[a] = (u8)(v > 255 ? 255 : v);
+    }
+    g_cov_ready = 1;
+}
+
 static void blend_px(u32 *buf, int stride, int bw, int bh,
                      int x, int y, u32 rgb, int a) {
     if (a <= 0) return;
+    if (!g_cov_ready) cov_boost_init();
+    a = g_cov_boost[a & 0xFF];
     u32 *d = px_at(buf, stride, bw, bh, x, y);
     if (!d) return;
     if (a >= 255) { *d = pixel(rgb); return; }
