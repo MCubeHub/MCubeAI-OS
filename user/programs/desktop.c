@@ -607,16 +607,18 @@ static int utf8_next(const char *s, int n, int i, u32 *cp) {
 /* Draw one 16x16 1 bpp glyph. Returns its advance (16 px). Missing glyphs get
  * a hollow box so unimplemented characters are visible instead of invisible.
  *
- * The ideographic ink fills the whole em box (rows 1..15), while the 8x16 Latin
- * face puts its baseline on row 13. Drawing both at the same top edge made
- * Chinese hang three pixels below the Latin baseline, which reads as text
- * bouncing up and down in mixed lines. Lift the CJK bitmap two pixels so its
- * bottom lands on that baseline. */
+ * Baseline work, measured from the font tables rather than guessed: the Latin
+ * face keeps its baseline on row 11 of the 16-row cell (cap height 4..11,
+ * descenders 12..13), while a Song ideograph fills rows 1..15. Drawing both at
+ * the same cell top therefore puts the bottom of a Chinese character three
+ * pixels below the Latin baseline - exactly the "one up, one down" look in
+ * mixed lines. Lifting the bitmap by four pixels drops its ink bottom onto
+ * row 11, the shared baseline. */
 static void gfx_cjk_glyph(u32 *buf, int stride, int bw, int bh,
                           int px, int py, u32 rgb, u32 cp,
                           int cx0, int cy0, int cx1, int cy1) {
     const u8 *g = ime_glyph(cp);
-    py -= 2;
+    py -= 4;
     if (!g) {
         for (int i = 0; i < 16; i++) {
             blend_px(buf, stride, bw, bh, px + i, py, rgb, 160);
