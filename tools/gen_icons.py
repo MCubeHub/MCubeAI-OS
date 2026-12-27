@@ -200,6 +200,49 @@ def icon_lgy():
     return im
 
 
+def icon_calc():
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    vgrad(im, box(8, 4, 40, 44), s(5), (0xFD, 0xFE, 0xFF), (0xDF, 0xE7, 0xF4))
+    rrect(d, box(12, 8, 36, 18), s(2), (0x1C, 0x27, 0x39, 255))
+    for row in range(3):
+        for col in range(3):
+            x = 12 + col * 8.5
+            y = 22 + row * 7
+            col_rgb = (0x7F, 0xA5, 0xD8, 255) if (row, col) != (2, 2) else \
+                      (0x3B, 0x82, 0xF6, 255)
+            rrect(d, box(x, y, x + 6, y + 5), s(1.4), col_rgb)
+    return im
+
+
+def icon_pictures():
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    mask = Image.new("L", (C, C), 0)
+    rrect(ImageDraw.Draw(mask), box(5, 9, 43, 41), s(4), 255)
+    scene = Image.new("RGBA", (C, C), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(scene)
+    # sky
+    for y in range(s(9), s(41)):
+        t = (y - s(9)) / max(1, s(32))
+        col = (int(0x6F + (0xBF - 0x6F) * t),
+               int(0xB6 + (0xD8 - 0xB6) * t),
+               int(0xF0 + (0xF2 - 0xF0) * t))
+        sd.line([(0, y), (C, y)], fill=col + (255,))
+    # sun
+    sd.ellipse([s(29), s(14), s(37), s(22)], fill=(0xFF, 0xDE, 0x7A, 255))
+    # hills
+    sd.polygon([(s(5), s(41)), (s(19), s(22)), (s(31), s(41))],
+               fill=(0x3F, 0x7D, 0x5C, 255))
+    sd.polygon([(s(21), s(41)), (s(33), s(26)), (s(43), s(41))],
+               fill=(0x2F, 0x63, 0x4A, 255))
+    im.paste(scene, (0, 0), mask)
+    d = ImageDraw.Draw(im)
+    d.ellipse([s(5), s(9), s(43), s(41)], outline=(0xFF, 0xFF, 0xFF, 235),
+              width=s(1.6))
+    return im
+
+
 ICONS = [
     ("Terminal", icon_terminal),
     ("Files", icon_files),
@@ -210,6 +253,8 @@ ICONS = [
     ("Settings", icon_settings),
     ("System", icon_system),
     ("LGY", icon_lgy),
+    ("Calculator", icon_calc),
+    ("Pictures", icon_pictures),
 ]
 
 
@@ -241,7 +286,8 @@ def main():
                     f.write("\n        ")
             f.write("\n    },\n")
         f.write("};\n\n")
-        f.write("static const char *const g_icon_names[ICON_ATLAS_COUNT] = {\n")
+        f.write("static const char *const g_icon_names[ICON_ATLAS_COUNT]"
+                " __attribute__((unused)) = {\n")
         for name, _ in rows:
             f.write('    "%s",\n' % name)
         f.write("};\n")

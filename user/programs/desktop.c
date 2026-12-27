@@ -1163,9 +1163,29 @@ static int icon_name_match(const char *hay, const char *needle) {
     return 0;
 }
 
+/* Window titles are free text ("File Explorer", "Task Manager", "/TEST.TXT"),
+ * so each pictogram is matched by a few keywords rather than by an exact app
+ * name. Order follows g_icon_names. */
+static const char *const g_icon_keys[][4] = {
+    { "terminal", "console", "shell", NULL },     /* Terminal   */
+    { "file", "explorer", NULL, NULL },           /* Files      */
+    { "notepad", "editor", ".txt", NULL },        /* Editor     */
+    { "slide", "deck", ".ppt", NULL },            /* Slides     */
+    { "browser", "mcube://", "http", NULL },      /* Browser    */
+    { "task", "process", NULL, NULL },            /* Tasks      */
+    { "setting", "control", NULL, NULL },         /* Settings   */
+    { "system", "monitor", "info", NULL },        /* System     */
+    { "lgy", "builder", "package", NULL },        /* LGY        */
+    { "calc", "calculator", NULL, NULL },         /* Calculator */
+    { "picture", "photo", "image", NULL },        /* Pictures   */
+};
+
 static int icon_lookup(const char *label) {
+    if (!label) return -1;
     for (int i = 0; i < ICON_ATLAS_COUNT; i++) {
-        if (icon_name_match(label, g_icon_names[i])) return i;
+        for (int k = 0; k < 4 && g_icon_keys[i][k]; k++) {
+            if (icon_name_match(label, g_icon_keys[i][k])) return i;
+        }
     }
     return -1;
 }
