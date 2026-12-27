@@ -13,6 +13,7 @@
 #include <mcube/percpu.h>
 #include <mcube/io.h>
 #include <mcube/lgy.h>
+#include <mcube/win32.h>
 
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
 #define PML4_INDEX(va) (((va) >> 39) & 0x1FF)
@@ -126,9 +127,11 @@ void user_as_destroy(u64 pml4_phys) {
     pmm_free_page(pml4_phys);
 }
 
-static int map_user_segment(u64 pml4_phys, const u8 *image,
-                            u64 vaddr, u64 filesz, u64 memsz,
-                            u64 offset, u32 seg_flags) {
+/* Exported so the PE loader can map .exe sections with exactly the same page
+ * flags and zero-fill rules as LGY/ELF segments. */
+int user_map_segment(u64 pml4_phys, const u8 *image,
+                     u64 vaddr, u64 filesz, u64 memsz,
+                     u64 offset, u32 seg_flags) {
     if (memsz == 0) return 0;
     if (vaddr < USER_BASE) return -EINVAL;
     if (vaddr + memsz < vaddr) return -EINVAL;
@@ -202,7 +205,7 @@ int user_load_lgy(u64 pml4_phys, const u8 *image, u64 size, u64 *entry_out) {
             entry_ok = 1;
         }
 
-        int rc = map_user_segment(pml4_phys, image, s->vaddr, s->filesz,
+        int rc = user_map_segment(pml4_phys, image, s->vaddr, s->filesz,
                                   s->memsz, s->offset, s->flags);
         if (rc != 0) return rc;
     }
@@ -233,7 +236,7 @@ int user_load_elf(u64 pml4_phys, const u8 *image, u64 size, u64 *entry_out) {
         if (ph->offset + ph->filesz > size) return -EINVAL;
 
         /* ELF PF_X/PF_W/PF_R share the LGY_SEG_* bit values. */
-        int rc = map_user_segment(pml4_phys, image, ph->vaddr, ph->filesz,
+        int rc = user_map_segment(pml4_phys, image, ph->vaddr, ph->filesz,
                                   ph->memsz, ph->offset, ph->flags);
         if (rc != 0) return rc;
     }
@@ -391,9 +394,16 @@ int user_exec(const u8 *image, u64 size, char *const argv[], char *const envp[],
     if (!pml4) return -ENOMEM;
 
     u64 entry = 0;
-    int rc = lgy_has_magic(image, size)
-                 ? user_load_lgy(pml4, image, size, &entry)
-                 : user_load_elf(pml4, image, size, &entry);
+    int is_pe = user_pe_detect(image, size);
+    int rc;
+    if (is_pe) {
+        u64 base = 0;
+        rc = user_load_pe(pml4, image, size, &entry, &base);
+    } else if (lgy_has_magic(image, size)) {
+        rc = user_load_lgy(pml4, image, size, &entry);
+    } else {
+        rc = user_load_elf(pml4, image, size, &entry);
+    }
     if (rc != 0) {
         user_as_destroy(pml4);
         return rc;
@@ -419,6 +429,18 @@ int user_exec(const u8 *image, u64 size, char *const argv[], char *const envp[],
     u64 argp[EXEC_MAX_ARGS];
     u64 envp_addr[EXEC_MAX_ENVS];
     int argc = 0, envc = 0;
+
+    if (is_pe) {
+        /* A PE entry point is an ordinary function: it expects a return
+         * address on the stack and 16-byte alignment, not an argv block. The
+         * command line is delivered through the Win32 bridge instead. */
+        u64 sp = ALIGN_DOWN(USER_STACK_TOP - 0x100, 16);
+        if (stack_push_u64(&st, &sp, 0) != 0) goto fail;
+        *entry_out = entry;
+        *rsp_out = sp;
+        *pml4_out = pml4;
+        return 0;
+    }
 
     while (argv && argv[argc] && argc < EXEC_MAX_ARGS) argc++;
     while (envp && envp[envc] && envc < EXEC_MAX_ENVS) envc++;

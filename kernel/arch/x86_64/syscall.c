@@ -21,6 +21,7 @@
 #include <mcube/ai.h>
 #include <mcube/acpi.h>
 #include <mcube/usb.h>
+#include <mcube/win32.h>
 
 struct pipe_end;
 
@@ -366,7 +367,8 @@ static long sys_write_nb(int fd, u64 ubuf, u64 len) {
     return pipe_write_nb(t->pipes[fd], buf, len);
 }
 
-static long sys_write(int fd, u64 ubuf, u64 len) {
+/* Shared with the Win32 bridge (WriteFile). */
+long sys_write(int fd, u64 ubuf, u64 len) {
     if (len > USER_IO_MAX) return -EINVAL;
 
     task_t *t = current_task();
@@ -487,7 +489,7 @@ static long sys_getcwd(u64 ubuf, u64 size) {
     return (long)n;
 }
 
-static NORETURN void sys_exit(int status) {
+NORETURN void sys_exit(int status) {
     task_t *t = current_task();
     if (t) {
         task_set_exit_status(status);
@@ -1351,8 +1353,13 @@ void syscall_handler(syscall_frame_t *f) {
         ret = sys_ai_log((u32)f->rdi, f->rsi);
         break;
     default:
-        /* Reserved AI endpoints (0x400..0x417) included. */
-        ret = -ENOSYS;
+        /* Win32 bridge: one number per imported entry point (see win32.h). */
+        if (f->nr >= SYS_WIN32_BASE && f->nr < SYS_WIN32_BASE + WIN32_COUNT) {
+            ret = win32_syscall((u32)(f->nr - SYS_WIN32_BASE), f);
+        } else {
+            /* Reserved AI endpoints (0x400..0x417) included. */
+            ret = -ENOSYS;
+        }
         break;
     }
     f->nr = (u64)ret;

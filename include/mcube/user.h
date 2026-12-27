@@ -14,6 +14,9 @@ u64  user_as_create(void);
 u64  user_as_clone(u64 src_pml4_phys);
 void user_as_destroy(u64 pml4_phys);
 int  user_map(u64 pml4_phys, u64 va, u64 pa, u64 flags);
+/* Map one loadable image segment (LGY, ELF or PE section) at `vaddr`. */
+int  user_map_segment(u64 pml4_phys, const u8 *image, u64 vaddr, u64 filesz,
+                      u64 memsz, u64 offset, u32 seg_flags);
 int  user_load_elf(u64 pml4_phys, const u8 *image, u64 size, u64 *entry_out);
 int  user_exec(const u8 *image, u64 size, char *const argv[], char *const envp[],
                u64 *entry_out, u64 *rsp_out, u64 *pml4_out);
