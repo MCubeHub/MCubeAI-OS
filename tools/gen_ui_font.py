@@ -18,6 +18,11 @@ import os
 CELL_W, CELL_H = 8, 16
 FIRST, LAST = 32, 126
 
+# Every glyph is drawn against this cell row. Centring each glyph on its own
+# ink box (the previous behaviour) moved short letters like "o" down and tall
+# ones like "h" up, so a line of text visibly wobbled.
+BASE_ROW = 12
+
 
 def find_font(name: str) -> str:
     candidates = [
@@ -42,20 +47,19 @@ def render(font_path: str, px: int):
     from PIL import Image, ImageDraw, ImageFont
 
     font = ImageFont.truetype(font_path, px)
+    ascent, _descent = font.getmetrics()
     glyphs = []
     for code in range(256):
         img = Image.new("L", (CELL_W, CELL_H), 0)
         if FIRST <= code <= LAST:
             ch = chr(code)
-            draw = ImageDraw.Draw(img)
-            if hasattr(draw, "textbbox"):
-                l, t, r, b = draw.textbbox((0, 0), ch, font=font)
-            else:
-                w, h = draw.textsize(ch, font=font)
-                l, t, r, b = 0, 0, w, h
-            x = (CELL_W - (r - l)) // 2 - l
-            y = (CELL_H - (b - t)) // 2 - t
-            draw.text((x, y), ch, font=font, fill=255)
+            # Draw on a taller scratch image whose baseline is BASE_ROW, then
+            # keep the 16 visible rows. Ascenders and descenders land where the
+            # type designer put them instead of being re-centred per glyph.
+            scratch = Image.new("L", (CELL_W, CELL_H + 32), 0)
+            ImageDraw.Draw(scratch).text(
+                (0, 16 + BASE_ROW - ascent), ch, font=font, fill=255)
+            img = scratch.crop((0, 16, CELL_W, 16 + CELL_H))
         glyphs.append([img.getpixel((x, y)) for y in range(CELL_H)
                        for x in range(CELL_W)])
     return glyphs
