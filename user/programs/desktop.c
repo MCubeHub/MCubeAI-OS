@@ -623,10 +623,10 @@ static void gfx_cjk_glyph(u32 *buf, int stride, int bw, int bh,
                           int px, int py, u32 rgb, u32 cp,
                           int cx0, int cy0, int cx1, int cy1) {
     const u8 *g = ime_glyph(cp);
-    /* The UI font's baseline is cell row 12 (see tools/gen_ui_font.py) and a
-     * Song glyph's ink ends on row 15, so the 16px cell has to move up by
-     * three rows for the two fonts to share one baseline. */
-    py -= 3;
+    /* Latin ink ends on cell row 11 (the baseline row; see the generated
+     * ui_font.c) while a Song glyph's ink runs to row 15, so the 16px cell
+     * moves up four rows to sit on the same baseline. */
+    py -= 4;
     if (!g) {
         for (int i = 0; i < 16; i++) {
             blend_px(buf, stride, bw, bh, px + i, py, rgb, 160);
